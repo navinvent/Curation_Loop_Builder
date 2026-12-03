@@ -63,8 +63,17 @@ keeps them apart.
 
 ## Why it is a loop
 
-Because removing a group changes every remaining group's score. z-scores are
-relative to the cohort, and the cohort just got smaller.
+Two reasons, and they are worth keeping apart.
+
+The first applies to any curation loop: **a human has to sign off, and removal
+is destructive.** That alone forces a stop-and-review step, which is why this
+cannot be a single automated function call.
+
+The second is specific to how this tool scores: **removing a group changes
+every remaining group's score.** Features are z-scored across members, so a
+score is relative to the cohort — and the cohort just got smaller. That is what
+makes a second round able to discover something the first could not, rather than
+simply re-confirming it.
 
 The shipped example dataset demonstrates it. These are the real numbers from
 `make_example_data.R`, with `composite_flag = 0.60`:
@@ -95,6 +104,41 @@ every round as the contamination around it is stripped away. Without
 round 3, and a tired analyst would eventually delete the result.
 
 To reproduce the table: `Rscript make_example_data.R`, then run the loop.
+
+### Relative scoring is a choice, and it is the reason rounds work here
+
+This tool takes your group labels as given and never changes them. It has no
+embedding, no neighbour graph and no way to regroup members — so the *only*
+route by which a later round can surface something new is the scoring coupling
+above. With absolute scoring (each group's mean, independent of every other
+group) a second round would return the identical number for every surviving
+group, and iterating would be pointless.
+
+That is the trade-off, stated plainly:
+
+| | relative (this tool) | absolute |
+|---|---|---|
+| a group's score depends on | the whole cohort | only its own members |
+| thresholds portable across datasets | yes — in SD units | no — tied to assay scale and normalisation |
+| later rounds can discover new candidates | yes | no, unless something regroups the members |
+| a mostly-contaminated cohort | no clean baseline, breaks down | still works |
+
+A threshold from one mode is meaningless in the other. If you are porting
+settings from a pipeline that scores absolute means, do not carry the numbers
+over — re-read the distribution Section 2 prints and set them again.
+
+### When this is the wrong tool
+
+**If the contamination is spread within your groups rather than concentrated in
+whole groups, this cannot help you.** It removes whole groups and never splits
+one. A pipeline that re-clusters its survivors after each removal has a
+genuinely different and often stronger mechanism: regrouping lets a cluster that
+was a mix of clean and contaminated members separate into a clean one and an
+obviously bad one. If that is your situation, the loop you want runs inside your
+clustering pipeline, not here.
+
+Use this when the unit of contamination *is* the group: a failed batch, a
+mis-enrolled site, a cluster that is wholly the wrong cell type.
 
 This is also why the loop is not a `for` loop and cannot be. You are the loop
 condition.
@@ -492,8 +536,19 @@ MIT. See `LICENSE`.
 ## Provenance
 
 Generalised from a working immune-island detection stage in a single-cell
-RNA-seq pipeline, where the score → review → remove → rescore structure and the
-fail-closed manifest were developed. The specific refusals in
-[What this refuses to do](#what-this-refuses-to-do) are not hypothetical: most
-of them are failures that occurred in that stage and were fixed there before
-this template was written.
+RNA-seq pipeline, where the score → review → remove → rescore structure, the
+weighted-panel composite and the fail-closed manifest were developed. The
+specific refusals in [What this refuses to do](#what-this-refuses-to-do) are not
+hypothetical: most of them are failures that occurred in that stage and were
+fixed there before this template was written.
+
+Two things were deliberately changed rather than carried over. That stage scores
+each cluster on the absolute mean of its own members and relies on re-clustering
+the survivors to make later rounds informative. This tool z-scores across the
+cohort instead, because it takes group labels as given and cannot regroup
+anything — see [Relative scoring is a
+choice](#relative-scoring-is-a-choice-and-it-is-the-reason-rounds-work-here).
+Neither approach is uniformly better, and the thresholds are not interchangeable.
+
+This tool has not yet been run on that pipeline's data: it is verified against
+synthetic data and the test suite only.
