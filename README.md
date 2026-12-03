@@ -168,8 +168,10 @@ assay matrix and the metadata and you are done — see
 | `score_panel.csv` | **you edit this.** What counts as evidence of contamination. |
 | `never_remove.txt` | **you edit this.** Groups that must never be proposed. |
 | `make_example_data.R` | generates `example_data/` — a synthetic 175-feature × 486-member cohort that exhibits the masking above. Run it once. |
+| `export_for_curation.R` | optional bridge: Seurat / SingleCellExperiment object → the two CSVs. Not needed if your data is already tabular. |
 | `removal_manifest.example.csv` | what a manifest looks like as written, before anyone edits it. Not read by anything. |
-| `tests/test_refusals.R` | 26 tests covering every refusal below. Run with `Rscript tests/test_refusals.R`. |
+| `tests/test_refusals.R` | 27 tests covering every refusal below. `Rscript tests/test_refusals.R`. |
+| `tests/test_export.R` | 24 tests for the bridge, including a round trip back through the loop's own readers. `Rscript tests/test_export.R`. |
 
 `example_data/` and `output/` are both gitignored — the example data is
 generated rather than shipped, so it is always reproducible from the seed. So
@@ -317,9 +319,47 @@ Any extra columns are carried through to the survivor file untouched, so sample
 or donor annotation survives the loop. Rename the two required columns via
 `cols` in CONFIG if yours differ.
 
-From Seurat: `write.csv(as.matrix(GetAssayData(obj, layer = "data")), ...)` and
-`obj@meta.data` with the cluster column. From a `SingleCellExperiment`:
-`assay(sce, "logcounts")` and `colData(sce)`.
+### Exporting from a Seurat or SingleCellExperiment object
+
+Use the bridge rather than rolling it by hand:
+
+```r
+source("export_for_curation.R")
+
+export_for_curation(
+  obj        = seurat_obj,
+  group_col  = "seurat_clusters",     # the cluster / batch / site column
+  panel_path = "score_panel.csv",     # exports only these features
+  out_dir    = "example_data",
+  carry      = c("donor", "orig.ident")   # optional, survives to the output
+)
+```
+
+It writes `values.csv` and `members.csv` in the shape above and prints a tally
+of features requested / exported / missing and cells exported.
+
+**It subsets to your panel's features by default, and that is the point.** A
+full matrix is features × cells — 20,000 × 50,000 is a billion numbers and
+several GB as CSV. The loop only ever reads the features your panel names, so
+exporting those rows turns a multi-GB write into a few hundred KB. `features =
+NA` exports everything and will refuse unless you also raise `max_cells`.
+
+Do **not** do this by hand with `as.matrix(GetAssayData(obj))` — that densifies
+the entire sparse matrix before any subsetting and is the usual way this runs a
+machine out of memory. The bridge subsets first, then densifies only the slice.
+
+It handles Seurat v5 (`layer=`) and v4 (`slot=`), sparse and dense matrices,
+`SingleCellExperiment`/`SummarizedExperiment`, or a plain
+`list(mat = <matrix>, meta = <data.frame>)` if you would rather assemble the
+pieces yourself.
+
+**What is tested:** `tests/test_export.R` covers the shaping, the refusals and a
+full round trip — export, then read it back with the loop's own
+`read_values()`, `read_members()` and `score_groups()`. The one function that
+touches the object API itself, `extract_matrix_and_meta()`, is **not** covered,
+because those tests run without Seurat installed. It is kept small enough to
+check by eye and fails with an explicit message rather than a wrong answer if
+the API differs from what it expects.
 
 ---
 
