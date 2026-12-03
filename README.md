@@ -590,5 +590,31 @@ anything — see [Relative scoring is a
 choice](#relative-scoring-is-a-choice-and-it-is-the-reason-rounds-work-here).
 Neither approach is uniformly better, and the thresholds are not interchangeable.
 
-This tool has not yet been run on that pipeline's data: it is verified against
-synthetic data and the test suite only.
+### First real run
+
+It has since been run end to end on a real single-cell dataset, exported through
+`export_for_curation.R`, and it converged: the second round flagged nothing and
+removed nothing, so Section 4 reported `CONVERGED` rather than hitting
+`max_rounds`.
+
+Two things that run established, neither of which the synthetic data could show:
+
+**The flags agree with an independent method.** The same dataset was also scored
+by the absolute-mean method described above — no z-scoring, thresholds tied to
+the assay scale instead of SD units. Both methods flagged the same groups, and
+ranked them in the same order. Two scoring choices, same verdict.
+
+**The masking effect is real and measurable, and it is not guaranteed to matter.**
+The top unflagged group's score rose by a fraction of a standard deviation in
+round 2, caused purely by the removal of the groups above it — the mechanism this
+loop is built around, observed rather than argued. It did not rise far enough to
+cross `composite_flag`, so round 2 produced no new candidate. Both halves of that
+are worth knowing: a second round is what demonstrates convergence, but it does
+not always find you something.
+
+The numbers behind those two findings are not reproduced here, because the
+dataset is not public. Nothing in this repo depends on them.
+
+Not covered by that run: `extract_matrix_and_meta()`'s object-API branch (the
+export went through the list seam), rounds beyond the second, and the protected
+list, which was empty.
