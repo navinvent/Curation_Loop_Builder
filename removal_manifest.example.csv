@@ -1,0 +1,5 @@
+group_id,n_members,n_members_scored,composite_score,set_complement,set_lymphoid,set_mhc_class_ii,set_myeloid,set_pan_immune,protected,high_confidence,flagged,flag_reason,confirmed_remove
+cluster_04,23,23,2.1303,2.123,2.2232,1.4908,2.2937,2.175,FALSE,TRUE,TRUE,HIGH_CONFIDENCE,
+cluster_06,19,19,2.052,2.1374,2.0653,1.4302,2.0321,2.2353,FALSE,TRUE,TRUE,HIGH_CONFIDENCE,
+cluster_09,28,28,0.9146,0.9466,0.8821,0.5572,0.924,1.0385,TRUE,FALSE,FALSE,PROTECTED_never_remove,
+cluster_07,35,35,0.5104,0.6897,0.5498,0.3872,0.4903,0.4787,FALSE,FALSE,FALSE,none,

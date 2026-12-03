@@ -1,0 +1,796 @@
+---
+title: "Curation Loop Builder"
+subtitle: "Score groups -> flag candidates -> confirm by hand -> remove -> rescore"
+output: html_document
+---
+
+Run the chunks in order. See README.md for the full walkthrough.
+
+- **CONFIG** - set `base_dir`, your two input files and the panel, then run it. Re-run it after any edit.
+- **Section 1** - score every group, flag candidates, write `removal_manifest_round<N>.csv`. Stops there.
+- **Section 2** - print the decision table. This is where you read before deciding.
+- **Section 3** - read the manifest *after you have edited it* and remove only confirmed groups.
+- **Section 4** - convergence report across every round run so far.
+
+The loop is not a `for` loop, and cannot be: you are the loop condition. One pass of
+Sections 1-3 is one round. To run another, raise `round_n` in CONFIG and go again.
+
+---
+
+# CONFIG
+
+```{r config}
+suppressPackageStartupMessages({
+  library(dplyr)
+  library(tidyr)
+  library(readr)
+  library(ggplot2)
+})
+
+# ============================================================
+# 1. WHERE THINGS ARE
+# ============================================================
+
+# Absolute path to wherever you cloned this repo. There is no way for the
+# script to guess this - change it first.
+base_dir <- "F:/Navin/Projects/Curation_Loop_Builder"
+
+# Where output lands. Point it at a project folder if you want the manifests and
+# figures to live there instead of inside the repo.
+out_dir <- file.path(base_dir, "output")
+
+# --- The two inputs -----------------------------------------------------------
+#
+# values_path: a CSV of per-member measurements. First column is the feature
+#   name; every other column is one member. Features in rows, members in
+#   columns - the orientation a counts matrix or a QC table already has.
+#
+# members_path: a CSV mapping each member to the group it belongs to. Needs a
+#   member column and a group column (named below). Any other columns are
+#   carried through untouched.
+#
+# "member" and "group" are deliberately abstract. Cells in clusters, samples in
+# batches, reads in libraries, patients in sites - the loop does not care.
+
+values_path  <- file.path(base_dir, "example_data", "values.csv")
+members_path <- file.path(base_dir, "example_data", "members.csv")
+
+cols <- list(
+  member = "member_id",
+  group  = "group_id"
+)
+
+# ============================================================
+# 2. WHAT DEFINES "UNWANTED"  (the first decision file)
+# ============================================================
+
+# score_panel.csv holds the decision, not this script. Columns:
+#   set_name | feature | weight
+#
+# Each set_name is one line of evidence. Within a set, the features are
+# averaged. Across sets, the set scores are combined as a weighted mean using
+# that set's weight. A set's weight is repeated on each of its rows; the first
+# value encountered wins.
+#
+# Keep the panel in the file, not here. The whole point is that someone can
+# change what counts as evidence without reading a line of R.
+
+panel_path <- file.path(base_dir, "score_panel.csv")
+
+# ============================================================
+# 3. THRESHOLDS
+# ============================================================
+
+# A group at or above composite_flag is FLAGGED - proposed for removal.
+# A group at or above high_confidence is flagged and marked as such, so an
+# obvious case is visually separable from a marginal one in the manifest.
+#
+# These are suggestions to a human, not decisions. Nothing is removed because a
+# threshold was crossed. See Section 3.
+
+thresholds <- list(
+  composite_flag  = 0.60,
+  high_confidence = 0.85
+)
+
+# Values are z-scored per feature across all members before scoring, so these
+# thresholds are in units of "mean standard deviations above the cohort mean,
+# averaged over the panel". They are NOT fractions and NOT probabilities.
+# Run one round, look at the score distribution Section 2 prints, then set them.
+
+# ============================================================
+# 4. THE PROTECTED LIST  (the second decision file)
+# ============================================================
+
+# never_remove.txt lists groups that must never be proposed, one per line,
+# '#' comments allowed. Its reason for existing: without it, a group you
+# examined and cleared in round 1 gets re-proposed in round 2, and round 3, and
+# you re-make the same decision every round until you make it wrong.
+#
+# A group listed here is still scored and still shown. It is just never flagged.
+
+never_remove_path <- file.path(base_dir, "never_remove.txt")
+
+# ============================================================
+# 5. WHICH ROUND IS THIS
+# ============================================================
+
+# Round 1 scores the data as it arrives. Round 2 scores what survived round 1.
+#
+# Raise this by one for each pass. Every artifact is suffixed with it, so no
+# round can overwrite another's evidence, and a wrong removal in round 2 can be
+# traced without re-running round 1.
+#
+# Why rounds exist at all: removing a group changes every remaining group's
+# z-scores, because the cohort it is being compared against just changed. A
+# single pass will miss a contaminated group that was masked by a worse one.
+
+round_n <- 1
+
+# Refuse to run past this many rounds. If you are on round 8 the panel is
+# wrong, not the data.
+max_rounds <- 6
+
+# ============================================================
+# 6. INTERNALS - no need to edit below here
+# ============================================================
+
+dir.create(out_dir, recursive = TRUE, showWarnings = FALSE)
+
+if (round_n < 1 || round_n != as.integer(round_n)) {
+  stop("round_n must be a whole number 1 or greater; got ", round_n,
+       call. = FALSE)
+}
+if (round_n > max_rounds) {
+  stop("round_n (", round_n, ") is past max_rounds (", max_rounds, ").\n",
+       "  Raising the cap is not the fix. Look at score_panel.csv: a loop that ",
+       "has not converged in ", max_rounds, " rounds is usually scoring ",
+       "something that is not actually contamination.", call. = FALSE)
+}
+
+.p <- function(...) file.path(out_dir, paste0(...))
+
+# Paths for this round. Section 1 writes the first two, you edit the manifest,
+# Section 3 reads it and writes the surviving membership.
+scores_path   <- .p("scores_round",   round_n, ".csv")
+manifest_path <- .p("removal_manifest_round", round_n, ".csv")
+members_out   <- .p("members_round",  round_n, "_surviving.csv")
+round_log     <- .p("round_log.csv")
+
+message("[config] round ", round_n, " of at most ", max_rounds,
+        "; output -> ", out_dir)
+```
+
+---
+
+# Section 1 - score and flag
+
+Reads the inputs, scores every group against the panel, flags candidates, and
+writes the manifest. It removes nothing.
+
+```{r section1-score-and-flag}
+# ------------------------------------------------------------------
+# Loaders. Each one validates rather than trusting the file.
+# ------------------------------------------------------------------
+
+read_members <- function(path, cols) {
+  if (!file.exists(path)) {
+    stop("members file not found:\n  ", path, call. = FALSE)
+  }
+  df <- readr::read_csv(path, show_col_types = FALSE, progress = FALSE)
+  miss <- setdiff(c(cols$member, cols$group), names(df))
+  if (length(miss)) {
+    stop("members file is missing column(s): ", paste(miss, collapse = ", "),
+         "\n  It has: ", paste(names(df), collapse = ", "),
+         "\n  Set cols$member / cols$group in CONFIG to match.", call. = FALSE)
+  }
+  df[[cols$member]] <- trimws(as.character(df[[cols$member]]))
+  df[[cols$group]]  <- trimws(as.character(df[[cols$group]]))
+
+  blank <- !nzchar(df[[cols$member]]) | is.na(df[[cols$member]]) |
+           !nzchar(df[[cols$group]])  | is.na(df[[cols$group]])
+  if (any(blank)) {
+    warning(sum(blank), " row(s) of the members file have a blank member or ",
+            "group and were dropped.", call. = FALSE)
+    df <- df[!blank, , drop = FALSE]
+  }
+  dup <- duplicated(df[[cols$member]])
+  if (any(dup)) {
+    stop(sum(dup), " member id(s) appear more than once in the members file, ",
+         "e.g. ", paste(utils::head(unique(df[[cols$member]][dup]), 3),
+                        collapse = ", "),
+         ".\n  A member in two groups would be counted twice in both.",
+         call. = FALSE)
+  }
+  df
+}
+
+read_values <- function(path) {
+  if (!file.exists(path)) {
+    stop("values file not found:\n  ", path, call. = FALSE)
+  }
+  raw <- readr::read_csv(path, show_col_types = FALSE, progress = FALSE)
+  if (ncol(raw) < 2) {
+    stop("values file needs a feature column plus at least one member column.",
+         call. = FALSE)
+  }
+  feat <- trimws(as.character(raw[[1]]))
+  mat  <- as.matrix(raw[, -1, drop = FALSE])
+  if (!is.numeric(mat)) {
+    bad <- names(raw)[-1][!vapply(raw[, -1, drop = FALSE], is.numeric, logical(1))]
+    stop("these member column(s) are not numeric: ",
+         paste(utils::head(bad, 5), collapse = ", "),
+         "\n  A stray text value in one cell turns the whole column to text.",
+         call. = FALSE)
+  }
+  if (anyDuplicated(feat)) {
+    stop("the values file repeats feature(s), e.g. ",
+         paste(utils::head(unique(feat[duplicated(feat)]), 3), collapse = ", "),
+         ".\n  Aggregate them first - this script will not pick one for you.",
+         call. = FALSE)
+  }
+  rownames(mat) <- feat
+  mat
+}
+
+read_panel <- function(path) {
+  if (!file.exists(path)) {
+    stop("panel file not found:\n  ", path, call. = FALSE)
+  }
+  p <- readr::read_csv(path, show_col_types = FALSE, progress = FALSE)
+  miss <- setdiff(c("set_name", "feature", "weight"), names(p))
+  if (length(miss)) {
+    stop("score_panel.csv is missing column(s): ", paste(miss, collapse = ", "),
+         call. = FALSE)
+  }
+  p$set_name <- trimws(as.character(p$set_name))
+  p$feature  <- trimws(as.character(p$feature))
+  p$weight   <- suppressWarnings(as.numeric(p$weight))
+
+  p <- p[nzchar(p$set_name) & nzchar(p$feature) & !is.na(p$set_name) &
+         !is.na(p$feature), , drop = FALSE]
+  if (!nrow(p)) stop("score_panel.csv has no usable rows.", call. = FALSE)
+
+  if (any(is.na(p$weight))) {
+    stop("score_panel.csv has non-numeric weight(s) on set(s): ",
+         paste(unique(p$set_name[is.na(p$weight)]), collapse = ", "),
+         call. = FALSE)
+  }
+  if (any(p$weight <= 0)) {
+    stop("score_panel.csv has weight <= 0 on set(s): ",
+         paste(unique(p$set_name[p$weight <= 0]), collapse = ", "),
+         "\n  To silence a set, delete its rows. A zero weight makes the ",
+         "composite's denominator lie about how much evidence went into it.",
+         call. = FALSE)
+  }
+  # One weight per set: the first wins, but say so if they disagree.
+  #
+  # n_distinct BEFORE first: summarise() evaluates its arguments in order, so
+  # computing `weight = first(weight)` first would overwrite the column and
+  # every later n_distinct(weight) would see a single value and report 1. The
+  # check would then never fire.
+  w <- p |>
+    dplyr::group_by(set_name) |>
+    dplyr::summarise(n_distinct_w = dplyr::n_distinct(weight),
+                     weight = dplyr::first(weight),
+                     .groups = "drop")
+  if (any(w$n_distinct_w > 1)) {
+    warning("set(s) ", paste(w$set_name[w$n_distinct_w > 1], collapse = ", "),
+            " have more than one weight in score_panel.csv. Using the first ",
+            "value for each. Make them consistent.", call. = FALSE)
+  }
+  list(long = p, weights = stats::setNames(w$weight, w$set_name))
+}
+
+read_never_remove <- function(path) {
+  if (!file.exists(path)) return(character(0))
+  x <- readLines(path, warn = FALSE)
+  x <- sub("#.*$", "", x)        # strip trailing comments
+  x <- trimws(x)
+  unique(x[nzchar(x)])
+}
+
+# ------------------------------------------------------------------
+# Scoring
+# ------------------------------------------------------------------
+
+#' z-score each feature across members, so sets measured on different scales
+#' can be averaged together without the loudest unit winning.
+zscore_features <- function(mat) {
+  mu <- rowMeans(mat, na.rm = TRUE)
+  sd <- apply(mat, 1, stats::sd, na.rm = TRUE)
+  flat <- !is.finite(sd) | sd == 0
+  if (any(flat)) {
+    message("[score] ", sum(flat), " feature(s) are constant across members ",
+            "and contribute nothing; set to 0 rather than NaN.")
+  }
+  z <- (mat - mu) / ifelse(flat, 1, sd)
+  z[flat, ] <- 0
+  z
+}
+
+score_groups <- function(mat, members, panel, cols, removals_expected = FALSE) {
+  # Only members present in BOTH files can be scored. Report the gap loudly:
+  # a silent intersection is how half a cohort disappears unnoticed.
+  in_mat <- colnames(mat)
+  in_mem <- members[[cols$member]]
+  only_mat <- setdiff(in_mat, in_mem)
+  only_mem <- setdiff(in_mem, in_mat)
+  if (length(only_mat)) {
+    # From round 2 on this is the expected state, not a problem: the values
+    # file still holds every original member, while the membership has shrunk
+    # to the survivors. Saying "warning" here every round would teach you to
+    # stop reading the warnings that do matter.
+    if (removals_expected) {
+      message("[score] ", length(only_mat), " member(s) in the values file are ",
+              "not in this round's membership - they were removed in an ",
+              "earlier round. Expected.")
+    } else {
+      warning(length(only_mat), " member(s) are in the values file but have no ",
+              "group in the members file, e.g. ",
+              paste(utils::head(only_mat, 3), collapse = ", "),
+              ". They cannot be scored.", call. = FALSE)
+    }
+  }
+  if (length(only_mem)) {
+    warning(length(only_mem), " member(s) have a group but no column in the ",
+            "values file, e.g. ", paste(utils::head(only_mem, 3), collapse = ", "),
+            ". They are counted in n_members but add no signal.", call. = FALSE)
+  }
+  keep <- intersect(in_mat, in_mem)
+  if (!length(keep)) {
+    stop("no member appears in both input files. Check that the member ids ",
+         "in the values file's header match cols$member in the members file.",
+         call. = FALSE)
+  }
+
+  # Features the panel asks for but the data does not have. Scoring a missing
+  # feature as zero would quietly dilute the set it belongs to.
+  want <- unique(panel$long$feature)
+  have <- intersect(want, rownames(mat))
+  if (!length(have)) {
+    stop("none of the ", length(want), " panel features appear in the values ",
+         "file. Check spelling and case - feature names are matched exactly.",
+         call. = FALSE)
+  }
+  if (length(have) < length(want)) {
+    missing <- setdiff(want, have)
+    warning(length(missing), " of ", length(want), " panel feature(s) are not ",
+            "in the values file and were dropped: ",
+            paste(utils::head(missing, 8), collapse = ", "),
+            if (length(missing) > 8) ", ..." else "",
+            "\n  Each set is averaged over only the features actually present.",
+            call. = FALSE)
+  }
+
+  z <- zscore_features(mat[have, keep, drop = FALSE])
+  mem <- members[members[[cols$member]] %in% keep, , drop = FALSE]
+  grp <- stats::setNames(mem[[cols$group]], mem[[cols$member]])
+
+  sets <- split(panel$long$feature, panel$long$set_name)
+  sets <- lapply(sets, function(f) intersect(unique(f), rownames(z)))
+  sets <- sets[vapply(sets, length, integer(1)) > 0]
+  if (!length(sets)) {
+    stop("every panel set lost all of its features. Nothing to score.",
+         call. = FALSE)
+  }
+
+  groups <- sort(unique(grp))
+  set_scores <- vapply(groups, function(g) {
+    cols_g <- names(grp)[grp == g]
+    vapply(sets, function(f) {
+      mean(z[f, cols_g, drop = FALSE], na.rm = TRUE)
+    }, numeric(1))
+  }, numeric(length(sets)))
+
+  # vapply drops to a vector when there is exactly one set; keep it a matrix.
+  if (!is.matrix(set_scores)) {
+    set_scores <- matrix(set_scores, nrow = length(sets),
+                         dimnames = list(names(sets), groups))
+  }
+
+  w <- panel$weights[rownames(set_scores)]
+  composite <- as.numeric(colSums(set_scores * w) / sum(w))
+
+  # n_members counts the full membership, including members with no values -
+  # it is a size, not a sample size. The two differ and the manifest shows both.
+  n_all <- as.integer(table(factor(members[[cols$group]], levels = groups)))
+  n_scored <- as.integer(table(factor(grp, levels = groups)))
+
+  out <- tibble::tibble(
+    group_id        = groups,
+    n_members       = n_all,
+    n_members_scored = n_scored,
+    composite_score = round(composite, 4)
+  )
+  ss <- as.data.frame(t(round(set_scores, 4)))
+  names(ss) <- paste0("set_", names(sets))
+  dplyr::bind_cols(out, ss) |> dplyr::arrange(dplyr::desc(composite_score))
+}
+
+flag_groups <- function(scores, thresholds, never_remove) {
+  protected <- scores$group_id %in% never_remove
+  if (length(never_remove)) {
+    unknown <- setdiff(never_remove, scores$group_id)
+    if (length(unknown)) {
+      warning(length(unknown), " entr(y/ies) in never_remove.txt match no ",
+              "group in this round: ", paste(utils::head(unknown, 5),
+                                             collapse = ", "),
+              "\n  Expected for groups removed in an earlier round; a typo ",
+              "otherwise.", call. = FALSE)
+    }
+  }
+  scores |>
+    dplyr::mutate(
+      protected       = protected,
+      high_confidence = composite_score >= thresholds$high_confidence & !protected,
+      immune_flag     = composite_score >= thresholds$composite_flag & !protected,
+      flag_reason = dplyr::case_when(
+        protected       ~ "PROTECTED_never_remove",
+        high_confidence ~ "HIGH_CONFIDENCE",
+        immune_flag     ~ "over_composite_flag",
+        TRUE            ~ "none"
+      ),
+      # Fail closed, and written BLANK rather than FALSE on purpose. There are
+      # three distinct states and a two-valued column cannot hold them:
+      #
+      #   blank -> nobody has looked at this row yet   (Section 3 refuses)
+      #   FALSE -> looked at it, keeping it            (Section 3 proceeds)
+      #   TRUE  -> looked at it, remove it             (Section 3 removes it)
+      #
+      # Defaulting to FALSE would make a freshly generated manifest identical
+      # to one a human reviewed and cleared, so the "unreviewed" check could
+      # never fire and the convergence report would credit you with a decision
+      # you never made. Skipping a round is itself a decision: type one FALSE.
+      confirmed_remove = NA
+    ) |>
+    dplyr::rename(flagged = immune_flag)
+}
+
+# ------------------------------------------------------------------
+# Run it
+# ------------------------------------------------------------------
+
+members_all <- read_members(members_path, cols)
+values_mat  <- read_values(values_path)
+panel       <- read_panel(panel_path)
+never_rm    <- read_never_remove(never_remove_path)
+
+# From round 2 on, score what survived the previous round, not the raw input.
+if (round_n > 1) {
+  prev <- .p("members_round", round_n - 1, "_surviving.csv")
+  if (!file.exists(prev)) {
+    stop("round ", round_n, " needs the survivors of round ", round_n - 1,
+         ":\n  ", prev,
+         "\n  Run Section 3 for round ", round_n - 1, " first, or set ",
+         "round_n back to 1.", call. = FALSE)
+  }
+  members_all <- read_members(prev, cols)
+  message("[section1] round ", round_n, ": scoring the ", nrow(members_all),
+          " member(s) that survived round ", round_n - 1, ".")
+}
+
+scores   <- score_groups(values_mat, members_all, panel, cols,
+                         removals_expected = round_n > 1)
+flagged  <- flag_groups(scores, thresholds, never_rm)
+
+readr::write_csv(flagged, scores_path)
+
+# Non-clobbering: if the manifest already exists, it may carry a human's
+# confirmations. Overwriting it would silently discard them.
+already_confirmed <- 0L
+if (file.exists(manifest_path)) {
+  existing <- readr::read_csv(manifest_path, show_col_types = FALSE,
+                              progress = FALSE)
+  if ("confirmed_remove" %in% names(existing)) {
+    ec <- toupper(trimws(as.character(existing$confirmed_remove)))
+    already_confirmed <- sum(ec %in% c("TRUE", "T", "YES", "Y", "1"))
+  }
+  message("[section1] manifest already exists and was NOT overwritten:\n  ",
+          manifest_path,
+          "\n  It carries ", already_confirmed, " confirmation(s).",
+          "\n  Delete it by hand if you want to regenerate it - and know that ",
+          "any confirmations in it go with it.")
+} else {
+  # na = "" so the unreviewed rows are genuinely EMPTY cells, not the literal
+  # text "NA". A spreadsheet shows an empty cell as empty and a human knows
+  # what to do with it; "NA" looks like a value that is already filled in.
+  readr::write_csv(flagged, manifest_path, na = "")
+  message("[section1] manifest written:\n  ", manifest_path,
+          "\n  confirmed_remove is blank on every row - fill it in, then run ",
+          "Section 3.")
+}
+
+# Staged tally. Every number the decision rests on, in one place.
+tally <- c(
+  groups_scored        = nrow(flagged),
+  members_in           = nrow(members_all),
+  members_with_values  = sum(flagged$n_members_scored),
+  panel_sets           = length(panel$weights),
+  protected            = sum(flagged$protected),
+  flagged              = sum(flagged$flagged),
+  of_which_high_conf   = sum(flagged$high_confidence),
+  already_confirmed    = already_confirmed
+)
+print(tally)
+
+if (tally[["flagged"]] == 0L) {
+  message("\n[section1] nothing flagged at composite_flag = ",
+          thresholds$composite_flag, ". Either the loop has converged, or the ",
+          "threshold is above the whole score range - Section 2 will show you ",
+          "which.")
+}
+```
+
+---
+
+# Section 2 - review
+
+The decision point. Nothing here changes any file.
+
+```{r section2-review, fig.width=10, fig.height=6}
+review <- readr::read_csv(scores_path, show_col_types = FALSE, progress = FALSE)
+
+cat("\n", strrep("=", 68), "\n", sep = "")
+cat("ROUND ", round_n, " - DECISION POINT\n", sep = "")
+cat(strrep("=", 68), "\n", sep = "")
+
+show_cols <- intersect(
+  c("group_id", "n_members", "n_members_scored", "composite_score",
+    "flagged", "high_confidence", "protected", "flag_reason",
+    "confirmed_remove"),
+  names(review)
+)
+print(as.data.frame(review[, show_cols]), row.names = FALSE)
+
+cat("\nScore distribution:\n")
+print(summary(review$composite_score))
+
+p <- ggplot(review, aes(x = reorder(group_id, composite_score),
+                        y = composite_score, fill = flag_reason)) +
+  geom_col() +
+  geom_hline(yintercept = thresholds$composite_flag,
+             linetype = "dashed", colour = "#c0392b") +
+  geom_hline(yintercept = thresholds$high_confidence,
+             linetype = "dotted", colour = "#7f8c8d") +
+  coord_flip() +
+  labs(
+    title    = paste0("Round ", round_n, " - composite score by group"),
+    subtitle = paste0("dashed = composite_flag (", thresholds$composite_flag,
+                      "); dotted = high_confidence (",
+                      thresholds$high_confidence, ")"),
+    x = NULL, y = "composite score (weighted mean of per-set z-scores)",
+    fill = "reason"
+  ) +
+  theme_minimal(base_size = 12)
+print(p)
+
+ggplot2::ggsave(.p("scores_round", round_n, ".png"), p,
+                width = 10, height = 6, dpi = 150, bg = "white")
+
+cat("\n", strrep("-", 68), "\n", sep = "")
+cat("To remove a group, open:\n  ", manifest_path, "\n", sep = "")
+cat("set confirmed_remove = TRUE on its row, save, then run Section 3.\n")
+cat("\nNothing is removed until you do. Three things worth knowing:\n")
+cat("  * confirmed_remove starts BLANK, not FALSE. Section 3 refuses a\n")
+cat("    manifest where every value is still blank. To remove nothing this\n")
+cat("    round on purpose, set at least one row to FALSE.\n")
+cat("  * You can confirm a group the score did NOT flag. The flag is a\n")
+cat("    suggestion; the manifest is the decision.\n")
+cat("  * A group you examined and want to keep belongs in never_remove.txt,\n")
+cat("    not just left FALSE - otherwise it is proposed again next round.\n")
+cat(strrep("-", 68), "\n", sep = "")
+```
+
+---
+
+# Section 3 - remove confirmed groups
+
+The gate. Reads the manifest you just edited and removes only what you confirmed.
+
+```{r section3-remove}
+#' Read the manifest and return the confirmed group ids.
+#'
+#' Every refusal here exists because the alternative is worse than stopping.
+read_confirmed <- function(path, protected) {
+  if (!file.exists(path)) {
+    stop("manifest not found:\n  ", path,
+         "\n  Run Section 1 for round ", round_n, " first.", call. = FALSE)
+  }
+  m <- readr::read_csv(path, show_col_types = FALSE, progress = FALSE)
+
+  # Check the column by NAME. Indexing a column that is not there yields NULL,
+  # and coercing NULL gives logical(0), which would turn "nobody has reviewed
+  # this yet" into "nothing to remove" - a silent pass through the one gate
+  # that is supposed to need a human.
+  if (!"confirmed_remove" %in% names(m)) {
+    stop("the manifest has no 'confirmed_remove' column:\n  ", path,
+         "\n  Add it, set it to TRUE on the groups to remove, and save.",
+         call. = FALSE)
+  }
+  if (!"group_id" %in% names(m)) {
+    stop("the manifest has no 'group_id' column:\n  ", path, call. = FALSE)
+  }
+
+  raw <- m$confirmed_remove
+  conf <- if (is.logical(raw)) raw else {
+    s <- toupper(trimws(as.character(raw)))
+    ifelse(s %in% c("TRUE", "T", "YES", "Y", "1"), TRUE,
+    ifelse(s %in% c("FALSE", "F", "NO", "N", "0", ""), FALSE, NA))
+  }
+
+  bad <- is.na(conf) & !is.na(raw) & nzchar(trimws(as.character(raw)))
+  if (any(bad)) {
+    stop("confirmed_remove has value(s) that are neither true nor false: ",
+         paste(unique(trimws(as.character(raw[bad]))), collapse = ", "),
+         "\n  in ", path,
+         "\n  Use TRUE or FALSE. Refusing to guess which way you meant.",
+         call. = FALSE)
+  }
+  if (all(is.na(conf))) {
+    stop("every confirmed_remove value is blank in:\n  ", path,
+         "\n  That is an unreviewed manifest, not a decision to remove ",
+         "nothing - and this tool will not act on a file nobody has opened.",
+         "\n  Set the rows you want gone to TRUE. To deliberately skip this ",
+         "round, set at least one row to FALSE.", call. = FALSE)
+  }
+
+  # which() rather than logical indexing: m$group_id[conf] returns NA for every
+  # blank row, feeding an NA group id into the removal.
+  ids <- unique(m$group_id[which(conf)])
+
+  # Last line of defence. A protected group should never have been flagged, but
+  # a human can still type TRUE on its row, and the protected list should win.
+  clash <- intersect(ids, protected)
+  if (length(clash)) {
+    stop("these group(s) are confirmed for removal but listed in ",
+         "never_remove.txt: ", paste(clash, collapse = ", "),
+         "\n  Resolve the contradiction: remove them from never_remove.txt, ",
+         "or set confirmed_remove back to FALSE.", call. = FALSE)
+  }
+  ids
+}
+
+confirmed <- read_confirmed(manifest_path, never_rm)
+
+#' Append one row to the run log, replacing this round's row if it is re-run.
+#' A round that removes NOTHING is logged too: that is what convergence looks
+#' like, and a log that only records removals can never show it.
+log_round <- function(confirmed, members_before, members_after) {
+  log_row <- tibble::tibble(
+    round             = round_n,
+    groups_scored     = nrow(flagged),
+    flagged           = sum(flagged$flagged),
+    groups_confirmed  = length(confirmed),
+    confirmed_ids     = paste(confirmed, collapse = ";"),
+    members_before    = members_before,
+    members_after     = members_after,
+    composite_flag    = thresholds$composite_flag,
+    high_confidence   = thresholds$high_confidence
+  )
+  if (file.exists(round_log)) {
+    old <- readr::read_csv(round_log, show_col_types = FALSE, progress = FALSE)
+    old <- old[old$round != round_n, , drop = FALSE]   # re-running replaces
+    log_row <- dplyr::bind_rows(old, log_row) |> dplyr::arrange(round)
+  }
+  readr::write_csv(log_row, round_log)
+}
+
+if (!length(confirmed)) {
+  log_round(character(0), nrow(members_all), nrow(members_all))
+  message("[section3] nothing confirmed for round ", round_n,
+          ". No members removed; no survivor file written.\n",
+          "  Logged as a zero-removal round. If Section 1 also flagged ",
+          "nothing, the loop has converged - Section 4 will say so.")
+} else {
+  unknown <- setdiff(confirmed, unique(members_all[[cols$group]]))
+  if (length(unknown)) {
+    stop("confirmed group(s) do not exist in this round's membership: ",
+         paste(unknown, collapse = ", "),
+         "\n  Editing the wrong round's manifest is the usual cause.",
+         call. = FALSE)
+  }
+
+  drop <- members_all[[cols$group]] %in% confirmed
+  surviving <- members_all[!drop, , drop = FALSE]
+
+  if (!nrow(surviving)) {
+    stop("that would remove every remaining member. Refusing.\n",
+         "  Confirmed: ", paste(confirmed, collapse = ", "), call. = FALSE)
+  }
+
+  readr::write_csv(surviving, members_out)
+
+  removal_tally <- c(
+    round            = round_n,
+    groups_confirmed = length(confirmed),
+    members_removed  = sum(drop),
+    members_surviving = nrow(surviving),
+    groups_surviving = length(unique(surviving[[cols$group]]))
+  )
+  print(removal_tally)
+
+  message("[section3] removed group(s): ", paste(confirmed, collapse = ", "))
+  message("[section3] survivors written:\n  ", members_out)
+
+  # Append to the run log, so Section 4 can report across rounds even in a
+  # fresh session.
+  log_round(confirmed, nrow(members_all), nrow(surviving))
+
+  message("\n[section3] NEXT: raise round_n to ", round_n + 1,
+          " in CONFIG, re-run CONFIG, then Section 1.\n",
+          "  Rescoring is not optional - removing a group changes every ",
+          "remaining group's z-scores.")
+}
+```
+
+---
+
+# Section 4 - convergence report
+
+What happened across every round so far. Safe to run at any point.
+
+```{r section4-convergence, fig.width=9, fig.height=5}
+if (!file.exists(round_log)) {
+  message("[section4] no round log yet - nothing has been removed.")
+} else {
+  log_df <- readr::read_csv(round_log, show_col_types = FALSE, progress = FALSE)
+  cat("\n", strrep("=", 68), "\n", sep = "")
+  cat("CONVERGENCE REPORT\n")
+  cat(strrep("=", 68), "\n", sep = "")
+  print(as.data.frame(log_df), row.names = FALSE)
+
+  cat("\nMembers retained: ", log_df$members_after[nrow(log_df)], " of ",
+      log_df$members_before[1], " (",
+      round(100 * log_df$members_after[nrow(log_df)] /
+            log_df$members_before[1], 1), "%)\n", sep = "")
+
+  i <- nrow(log_df)
+  last_conf <- log_df$groups_confirmed[i]
+  last_flag <- log_df$flagged[i]
+  cat("\n")
+  if (last_conf == 0 && last_flag == 0) {
+    cat("CONVERGED. Round ", log_df$round[i], " flagged nothing and removed ",
+        "nothing.\n", sep = "")
+  } else if (last_conf == 0) {
+    cat("Round ", log_df$round[i], " flagged ", last_flag, " group(s) and you ",
+        "confirmed none.\nThat is a decision, not convergence: the loop stops ",
+        "here because you stopped it.\nIf those groups are keepers, put them in ",
+        "never_remove.txt so the next\nrun does not raise them again.\n",
+        sep = "")
+  } else {
+    cat("NOT CONVERGED. Round ", log_df$round[i], " still removed ", last_conf,
+        " group(s).\nRaise round_n to ", log_df$round[i] + 1,
+        " and run Sections 1-3 again.\n", sep = "")
+  }
+
+  if (any(diff(log_df$composite_flag) != 0) ||
+      any(diff(log_df$high_confidence) != 0)) {
+    cat("\nNOTE: the thresholds changed between rounds. The rounds are not",
+        "\n      directly comparable, and the log records which was used",
+        "\n      where. Say so in your methods.\n")
+  }
+
+  pl <- ggplot(log_df, aes(round, members_after)) +
+    geom_line(linewidth = 1, colour = "#2c3e50") +
+    geom_point(size = 3, colour = "#2c3e50") +
+    geom_text(aes(label = paste0("-", groups_confirmed, " grp")),
+              vjust = -0.9, size = 3.2) +
+    scale_x_continuous(breaks = log_df$round) +
+    labs(title = "Members surviving after each round",
+         x = "round", y = "members remaining") +
+    theme_minimal(base_size = 12)
+  print(pl)
+  ggplot2::ggsave(.p("convergence.png"), pl, width = 9, height = 5,
+                  dpi = 150, bg = "white")
+}
+```
+
+---
+
+# Session info
+
+```{r session-info}
+writeLines(capture.output(sessionInfo()), .p("session_info.txt"))
+sessionInfo()
+```

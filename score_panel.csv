@@ -1,0 +1,16 @@
+set_name,feature,weight
+pan_immune,PTPRC,3
+lymphoid,CD3D,2
+lymphoid,CD3E,2
+lymphoid,CD2,2
+lymphoid,TRAC,2
+myeloid,CD14,2
+myeloid,AIF1,2
+myeloid,LYZ,2
+myeloid,FCER1G,2
+complement,C1QA,1
+complement,C1QB,1
+complement,C1QC,1
+mhc_class_ii,CD74,1
+mhc_class_ii,HLA-DRA,1
+mhc_class_ii,HLA-DPA1,1

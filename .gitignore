@@ -1,0 +1,18 @@
+# Live working files and real data - never shipped
+/values.csv
+/members.csv
+/output/
+/example_data/
+
+# R / editor noise
+.Rproj.user/
+.Rhistory
+.RData
+.Ruserdata
+*.Rproj
+*.nb.html
+*_cache/
+*_files/
+Rplots.pdf
+.DS_Store
+Thumbs.db

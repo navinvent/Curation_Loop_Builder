@@ -1,0 +1,23 @@
+cff-version: 1.2.0
+message: "If you use this tool, please cite it as below."
+type: software
+title: "Curation Loop Builder"
+abstract: "A human-gated iterative tool for curating groups out of a dataset: scores each group against an editable feature panel, proposes candidates in a reviewable manifest that defaults to removing nothing, and removes only what a human has explicitly confirmed, then rescores the survivors. Built because removing a group changes every remaining group's score, so a single-pass filter misses contamination masked by worse offenders."
+authors:
+  - given-names: "Navin Kumar"
+    family-names: "Balagopal"
+    alias: "navinvent"
+    orcid: "https://orcid.org/0000-0002-3012-2469"
+repository-code: "https://github.com/navinvent/Curation_Loop_Builder"
+url: "https://github.com/navinvent/Curation_Loop_Builder"
+license: "MIT"
+date-released: "2026-12-02"
+version: "1.0.0"
+keywords:
+  - quality-control
+  - cluster-curation
+  - contamination
+  - single-cell
+  - human-in-the-loop
+  - reproducible-research
+  - bioinformatics

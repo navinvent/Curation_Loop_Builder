@@ -1,0 +1,33 @@
+# never_remove.txt
+#
+# Groups listed here are scored and shown, but never flagged, and Section 3
+# refuses to remove them even if confirmed_remove is set to TRUE by hand.
+#
+# One group id per line. Blank lines and '#' comments are ignored. Trailing
+# comments on a line are stripped, so this is fine:
+#
+#   cluster_07   # checked 2026-03-12, genuinely co-expresses the panel
+#
+# Why this file exists
+# --------------------
+# Without it, a group you examined and decided to keep gets re-proposed every
+# round, and you re-make the same decision until the round you make it wrong.
+# A decision to KEEP something is a decision, and it belongs in a file too.
+#
+# What belongs here
+# -----------------
+# A group whose panel score is real but expected - the biology you are
+# studying rather than contamination. A tumour-associated macrophage cluster in
+# an immune study. A deliberately spiked-in control. A cell type that genuinely
+# expresses the markers you are screening on.
+#
+# What does NOT belong here
+# -------------------------
+# A group you have not looked at yet. Leaving confirmed_remove = FALSE is how
+# you say "not this round". This file is for "not ever, and here is why".
+#
+# The example below refers to the shipped example_data. Replace it with your
+# own group ids - and leaving it in place costs you nothing on real data,
+# because an entry matching no group only produces a warning.
+
+cluster_09   # example: expected panel expression, not contamination
